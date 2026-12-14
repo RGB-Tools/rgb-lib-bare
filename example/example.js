@@ -1,0 +1,845 @@
+/**
+ * Usage example for @rgb-tools/rgb-lib-bare.
+ *
+ * Runs under the Bare runtime against the rgb-lib regtest services. It is a
+ * port of the @rgb-tools/rgb-lib (Node.js) example, so it exercises the same
+ * API calls in the same order.
+ *
+ *   npm run regtest_start   # start regtest services
+ *   npm run example         # run this script with Bare
+ *   npm run regtest_stop    # stop regtest services
+ *
+ * The platform package of the host must be built first (`npm run build`).
+ */
+
+"use strict";
+
+const fs = require("bare-fs");
+const { spawnSync } = require("bare-subprocess");
+
+// the types used below are from the type definitions of the bindings
+// (index.d.ts), which `npm run check-example` checks this file against
+const rgblib = require("..");
+
+const PROXY_URL = "rpc://127.0.0.1:3000/json-rpc";
+const ELECTRUM_URL = "tcp://localhost:50001";
+const BITCOIND_URL = "http://127.0.0.1:18443";
+/** @type {import('..').BitcoindAuth} */
+const BITCOIND_AUTH = {
+    UserPass: { username: "user", password: "default_password" },
+};
+// paths are resolved from this file, so the example can run from any directory
+const EXAMPLE_DIR = __dirname;
+const ROOT_DIR = `${EXAMPLE_DIR}/..`;
+const DATA_DIR = `${EXAMPLE_DIR}/data`;
+const REGTEST_SCRIPT = `${ROOT_DIR}/rgb-lib/tests/regtest.sh`;
+const COMPOSE_FILE = `${ROOT_DIR}/rgb-lib/tests/compose.yaml`;
+// file attached to the UDA asset as its media
+const UDA_MEDIA_FILE = `${ROOT_DIR}/README.md`;
+const EVM_RPC_URL = "http://127.0.0.1:8545";
+// EIP-155 chain ID of the anvil node
+const EVM_CHAIN_ID = "31337";
+// anvil's first pre-funded account (a well-known development key)
+const EVM_PRIVATE_KEY =
+    "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+// blocks to mine on anvil for the latest block to become finalized
+const EVM_FINALITY_DEPTH = 64;
+// blocks a mint leaves for its lock, after the latest one when it begins
+const MINT_LOCK_BLOCKS = 1000;
+
+// run a command synchronously, returning its stdout and stderr as strings
+function run(cmd, args) {
+    let res;
+    try {
+        res = spawnSync(cmd, args);
+    } catch (e) {
+        // bare-subprocess throws (instead of returning an error) when the command
+        // cannot be spawned
+        throw new Error(`Unable to run ${cmd}: ${e.message}`);
+    }
+    const stdout = res.stdout ? res.stdout.toString() : "";
+    const stderr = res.stderr ? res.stderr.toString() : "";
+    if (res.status !== 0) {
+        throw new Error(
+            `${cmd} ${args.join(" ")} exited with ${res.status}: ${stderr}`,
+        );
+    }
+    return { stdout, stderr };
+}
+
+function mine(numBlocks) {
+    try {
+        run(REGTEST_SCRIPT, ["mine", String(numBlocks)]);
+        console.log("Mined " + numBlocks + " blocks");
+    } catch (e) {
+        throw new Error(`Unable to mine: ${e}`);
+    }
+}
+
+function sendToAddress(address, amt) {
+    try {
+        const res = run(REGTEST_SCRIPT, [
+            "sendtoaddress",
+            address,
+            String(amt),
+        ]);
+        console.log("Sent, TXID: " + res.stdout.trim());
+    } catch (e) {
+        throw new Error(`Unable to send bitcoins: ${e}`);
+    }
+}
+
+// JSON.stringify doesn't support BigInt values, print them as strings
+function toJson(value) {
+    return JSON.stringify(value, (_key, v) =>
+        typeof v === "bigint" ? v.toString() : v,
+    );
+}
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// run a command in the anvil container, returning its (trimmed) output
+function anvilExec(args) {
+    let res;
+    try {
+        res = run("docker", [
+            "compose",
+            "-f",
+            COMPOSE_FILE,
+            "exec",
+            "-T",
+            "anvil",
+            ...args,
+        ]);
+    } catch (e) {
+        throw new Error(`Unable to run ${args[0]} ${args[1]}: ${e.message}`);
+    }
+    // forge may print to either stdout or stderr
+    return `${res.stdout}\n${res.stderr}`.trim();
+}
+
+function cast(args) {
+    return anvilExec(["cast", ...args, "--rpc-url", EVM_RPC_URL]).split(
+        "\n",
+    )[0];
+}
+
+function castSend(contract, sig, args) {
+    cast(["send", contract, sig, ...args, "--private-key", EVM_PRIVATE_KEY]);
+}
+
+// deploy a contract from rgb-lib/tests/contracts, returning its address
+function forgeCreate(target, constructorArgs) {
+    const args = [
+        "forge",
+        "create",
+        `/contracts/${target}`,
+        "--rpc-url",
+        EVM_RPC_URL,
+        "--private-key",
+        EVM_PRIVATE_KEY,
+        "--cache-path",
+        "/tmp/forge-cache",
+        "--out",
+        "/tmp/forge-out",
+        "--root",
+        "/tmp",
+        "--contracts",
+        "/contracts",
+        "--remappings=@openzeppelin/=/tmp/lib/openzeppelin-contracts/",
+        "--broadcast",
+    ];
+    if (constructorArgs.length > 0) {
+        args.push("--constructor-args", ...constructorArgs);
+    }
+    const line = anvilExec(args)
+        .split("\n")
+        .find((l) => l.includes("Deployed to:"));
+    if (!line) {
+        throw new Error(`Unable to find the address of ${target}`);
+    }
+    return line.split("Deployed to:")[1].trim();
+}
+
+// deploy an ERC-20 token and a bridge contract locking it on anvil
+function deployTokenAndBridge() {
+    anvilExec([
+        "sh",
+        "-c",
+        "test -f /tmp/lib/.openzeppelin-installed || { forge install OpenZeppelin/openzeppelin-contracts --root /tmp --no-git && touch /tmp/lib/.openzeppelin-installed; }",
+    ]);
+    // the bridge reads the block number of a lock from the Arbitrum system
+    // precompile, which anvil doesn't have: install a mock in its place
+    const arbSys = forgeCreate("MockArbSys.sol:MockArbSys", []);
+    cast([
+        "rpc",
+        "anvil_setCode",
+        "0x0000000000000000000000000000000000000064",
+        cast(["code", arbSys]),
+    ]);
+    const token = forgeCreate("TestERC20.sol:TestERC20", [
+        "Bridged Token",
+        "BRG",
+        "18",
+        "1000000",
+    ]);
+    const bridge = forgeCreate("MinimalBridge.sol:MinimalBridge", [token]);
+    console.log(`Deployed token ${token} and bridge ${bridge}`);
+    return [token, bridge];
+}
+
+function evmBlockNumber() {
+    return Number(cast(["block-number"]));
+}
+
+function evmMine(numBlocks) {
+    cast(["rpc", "anvil_mine", `0x${numBlocks.toString(16)}`]);
+    console.log("Mined " + numBlocks + " EVM blocks");
+}
+
+// lock tokens on the bridge for a mint, with no deadline of its own
+function lockMint(token, bridge, amount, lockId) {
+    castSend(token, "approve(address,uint256)", [bridge, amount.toString()]);
+    castSend(bridge, "fundsIn(uint256,uint256,uint64)", [
+        amount.toString(),
+        `0x${lockId}`,
+        "18446744073709551615",
+    ]);
+    console.log("Locked " + amount + " tokens for lock " + lockId);
+}
+
+// refresh until a transfer changes status, as the counterparty may need time
+async function waitForRefresh(wallet, online) {
+    for (let i = 0; i < 30; i++) {
+        const res = await wallet.refresh(online, null, [], false);
+        if (Object.values(res).some((t) => t.updatedStatus !== null)) {
+            return;
+        }
+        await sleep(1000);
+    }
+    throw new Error("Timeout waiting for refresh");
+}
+
+async function mineAndRefresh(wallet, online) {
+    mine(1);
+    await wallet.refresh(online, null, [], false);
+}
+
+/** @returns {import('..').OnlineOptions} */
+function onlineOptions() {
+    return {
+        indexerConfig: { Electrum: { url: ELECTRUM_URL } },
+        skipConsistencyCheck: false,
+        vanillaSyncLookback: 20n,
+        failedWitnessReceiveGraceSecs: 604800n,
+        proxyAuthKeys: {},
+        // the EVM chain to use for BFA mints, by EIP-155 chain ID
+        evmChains: {
+            [EVM_CHAIN_ID]: {
+                rpcUrl: EVM_RPC_URL,
+                minMintLockBlocks: 2n,
+                maxMintLockBlocks: 1000000n,
+            },
+        },
+    };
+}
+
+/**
+ * @param {bigint | null} vanillaKeychain
+ * @returns {Promise<[
+ *   import('..').Wallet,
+ *   import('..').Online,
+ *   import('..').WalletData,
+ *   import('..').SinglesigKeys
+ * ]>}
+ */
+async function initWallet(vanillaKeychain) {
+    const bitcoinNetwork = "Regtest";
+    const witnessVersion = "Taproot";
+    const keys = await rgblib.generateKeys(bitcoinNetwork, witnessVersion);
+    console.log("Keys: " + toJson(keys));
+
+    const restoredKeys = await rgblib.restoreKeys(
+        bitcoinNetwork,
+        keys.mnemonic,
+        witnessVersion,
+    );
+    console.log("Restored keys: " + toJson(restoredKeys));
+
+    /** @type {import('..').SinglesigKeys} */
+    const singlesigKeys = {
+        accountXpubVanilla: keys.accountXpubVanilla,
+        accountXpubColored: keys.accountXpubColored,
+        vanillaKeychain,
+        masterFingerprint: keys.masterFingerprint,
+        mnemonic: keys.mnemonic,
+        witnessVersion: keys.witnessVersion,
+    };
+    /** @type {import('..').WalletData} */
+    const walletData = {
+        dataDir: DATA_DIR,
+        bitcoinNetwork,
+        databaseType: "Sqlite",
+        maxAllocationsPerUtxo: 1n,
+        supportedSchemas: ["Cfa", "Nia", "Uda", "Ifa", "Bfa"],
+        allowRecklessSchemas: false,
+        addressReuseVanilla: false,
+        addressReuseColoredAuto: false,
+    };
+    console.log("Creating wallet...");
+    const wallet = await rgblib.Wallet.create(walletData, singlesigKeys);
+    console.log("Wallet created");
+
+    let btcBalance = await wallet.getBtcBalance(null, true);
+    console.log("BTC balance (no online): " + toJson(btcBalance));
+
+    const address = await wallet.getAddress();
+    console.log("Address: " + address);
+
+    sendToAddress(address, 1);
+
+    console.log("Wallet is going online...");
+    const online = await wallet.goOnline(onlineOptions());
+    console.log("Wallet went online");
+
+    btcBalance = await wallet.getBtcBalance(online, false);
+    console.log("BTC balance: " + toJson(btcBalance));
+
+    const created = await wallet.createUtxos(
+        online,
+        false,
+        25n,
+        null,
+        1n,
+        false,
+    );
+    console.log("Created " + created + " UTXOs");
+
+    return [wallet, online, walletData, singlesigKeys];
+}
+
+async function main() {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+
+    let protocol = await rgblib.checkIndexerUrl(ELECTRUM_URL, null, "Regtest");
+    console.log("Indexer protocol: " + toJson(protocol));
+    protocol = await rgblib.checkIndexerUrl(
+        BITCOIND_URL,
+        BITCOIND_AUTH,
+        "Regtest",
+    );
+    console.log("Indexer protocol: " + toJson(protocol));
+
+    const [token, bridge] = deployTokenAndBridge();
+
+    const [wallet, online, walletData, singlesigKeys] = await initWallet(null);
+
+    const asset1 = await wallet.issueAssetNia("USDT", "Tether", 2n, [
+        777n,
+        66n,
+    ]);
+    console.log("Issued a NIA asset " + toJson(asset1));
+
+    const asset2 = await wallet.issueAssetCfa("Cfa", "desc", 2n, [777n], null);
+    console.log("Issued a CFA asset: " + toJson(asset2));
+
+    const asset3 = await wallet.issueAssetUda(
+        "TKN",
+        "Token",
+        null,
+        2n,
+        UDA_MEDIA_FILE,
+        [],
+    );
+    console.log("Issued a UDA asset: " + toJson(asset3));
+
+    // an IFA asset with an inflation right and a link right
+    const asset4 = await wallet.issueAssetIfa(
+        "IFA",
+        "Inflatable",
+        2n,
+        [1000n],
+        [500n],
+        null,
+        true,
+        null,
+        false,
+    );
+    console.log("Issued an IFA asset: " + toJson(asset4));
+
+    // a second IFA asset, linked from the first one (e.g. replacing it)
+    const asset5 = await wallet.issueAssetIfa(
+        "IFAV2",
+        "Inflatable v2",
+        2n,
+        [1000n],
+        [],
+        null,
+        true,
+        asset4.assetId,
+        false,
+    );
+    console.log("Issued an IFA asset: " + toJson(asset5));
+
+    // a BFA asset, bridged from the bridge contract on the EVM chain, with 2
+    // mint rights as each mint spends one and the last one cannot be spent
+    const asset6 = await wallet.issueAssetBfa(
+        "BFA",
+        "Bridged",
+        2n,
+        2n,
+        BigInt(EVM_CHAIN_ID),
+        bridge,
+        null,
+        false,
+        asset5.assetId,
+        false,
+    );
+    console.log("Issued a BFA asset: " + toJson(asset6));
+
+    const assets1 = await wallet.listAssets(["Nia", "Cfa"]);
+    console.log("Assets: " + toJson(assets1));
+
+    let assets2 = await wallet.listAssets([]);
+    console.log("Assets: " + toJson(assets2));
+
+    const metadata = await wallet.getAssetMetadata(asset5.assetId);
+    console.log("IFA asset metadata: " + toJson(metadata));
+
+    const [rcvWallet, rcvOnline] = await initWallet(3n);
+
+    const now = Math.floor(Date.now() / 1000);
+    // invoices need at least 15 minutes left when sending
+    const rcvExpirationTimestamp = BigInt(now + 86400);
+    // the send must expire at least 5 minutes in the future and at least 10
+    // minutes before the earliest invoice expiration
+    const sendExpirationTimestamp = BigInt(now + 3600);
+    const receiveData1 = await rcvWallet.blindReceive(
+        rcvOnline,
+        null,
+        { Fungible: 100n },
+        "Exact",
+        rcvExpirationTimestamp,
+        [PROXY_URL],
+        1n,
+        null,
+        null,
+    );
+    console.log("Receive data: " + toJson(receiveData1));
+
+    const receiveData2 = await rcvWallet.witnessReceive(
+        rcvOnline,
+        null,
+        { Fungible: 50n },
+        "Whatever",
+        rcvExpirationTimestamp,
+        [PROXY_URL],
+        1n,
+        "Optional",
+        null,
+        null,
+    );
+    console.log("Receive data: " + toJson(receiveData2));
+
+    const invoiceData1 = await rgblib.invoiceData(receiveData1.invoice);
+    console.log("Invoice data: " + toJson(invoiceData1));
+    const invoiceData2 = await rgblib.invoiceData(receiveData2.invoice);
+    console.log("Invoice data: " + toJson(invoiceData2));
+
+    /** @type {Record<string, import('..').Recipient[]>} */
+    const recipientMap = {
+        [asset1.assetId]: [
+            {
+                recipientId: invoiceData1.recipientId,
+                witnessData: null,
+                assignment: { Fungible: 100n },
+                transportEndpoints: invoiceData1.transportEndpoints,
+                publicKey: invoiceData1.publicKey,
+                encryption: invoiceData1.encryption,
+                expirationTimestamp: invoiceData1.expirationTimestamp,
+            },
+        ],
+        [asset2.assetId]: [
+            {
+                recipientId: invoiceData2.recipientId,
+                witnessData: {
+                    amountSat: 1500n,
+                    blinding: null,
+                },
+                assignment: { Fungible: 50n },
+                transportEndpoints: invoiceData2.transportEndpoints,
+                publicKey: invoiceData2.publicKey,
+                encryption: invoiceData2.encryption,
+                expirationTimestamp: invoiceData2.expirationTimestamp,
+            },
+        ],
+    };
+
+    const sendResult = await wallet.send(
+        online,
+        recipientMap,
+        false,
+        2n,
+        1n,
+        sendExpirationTimestamp,
+        PROXY_URL,
+    );
+    console.log("Sent: " + toJson(sendResult));
+
+    await rcvWallet.refresh(rcvOnline, null, [], false);
+    await wallet.refresh(online, null, [], false);
+
+    mine(1);
+
+    await rcvWallet.refresh(rcvOnline, null, [], false);
+    await wallet.refresh(online, null, [], false);
+
+    const rcvAssets = await rcvWallet.listAssets([]);
+    console.log("Assets: " + toJson(rcvAssets));
+
+    const rcvAssetBalance = await rcvWallet.getAssetBalance(asset1.assetId);
+    console.log("Asset balance: " + toJson(rcvAssetBalance));
+
+    await wallet.sync(online, {
+        keychain: "Colored",
+        strategy: "FullSync",
+    });
+
+    await wallet.sync(online, {
+        keychain: { Vanilla: { lookback: 20n } },
+        strategy: "FastSync",
+    });
+
+    let transfers = await wallet.listTransfers({ Id: asset1.assetId }, null);
+    console.log("Transfers: " + toJson(transfers));
+    transfers = await wallet.listTransfers("AnyOrNone", {
+        Txid: sendResult.txid,
+    });
+    console.log("Transfers (send TXID): " + toJson(transfers));
+
+    // inspect and validate the sent consignment, without a wallet
+    const consignmentTransfer = transfers.find(
+        (t) => t.consignmentPath !== null,
+    );
+    const consignmentPath =
+        consignmentTransfer && consignmentTransfer.consignmentPath;
+    if (!consignmentPath) {
+        throw new Error("No consignment found for the send");
+    }
+    const inspection = await rgblib.inspectConsignment(consignmentPath, {
+        Witness: sendResult.txid,
+    });
+    console.log("Consignment inspection: " + toJson(inspection));
+    const validation = await rgblib.validateConsignment(
+        consignmentPath,
+        { Electrum: { url: ELECTRUM_URL } },
+        {},
+        1n,
+        {
+            bitcoinNetwork: "Regtest",
+            offchainTxid: null,
+            expectedAssetId: null,
+            inspect: null,
+        },
+    );
+    console.log("Consignment validation: " + toJson(validation));
+
+    // inflate the IFA asset, first in steps then in one go
+    const inflateBegin = await wallet.inflateBegin(
+        online,
+        asset4.assetId,
+        [100n],
+        2n,
+        1n,
+        false,
+    );
+    console.log("Inflate begin: " + toJson(inflateBegin));
+    // inspect the operation before signing it, without a wallet: the fascia
+    // file holds the RGB data the PSBT commits to, and the schema of the asset
+    // lets the structure of its transitions be checked too. Only a begin made
+    // as a dry run (the last argument) saves no fascia, so has no path
+    const fasciaPath = inflateBegin.details.fasciaPath;
+    if (fasciaPath === null) {
+        throw new Error("inflateBegin returned no fascia path");
+    }
+    const fasciaInspection = await rgblib.inspectFascia(
+        inflateBegin.psbt,
+        fasciaPath,
+        inflateBegin.details.entropy,
+        // limits on the fascia size (1 MiB) and on the number of its bundles
+        1048576n,
+        10n,
+        "Regtest",
+        { [asset4.assetId]: "Ifa" },
+    );
+    console.log("Fascia inspection: " + toJson(fasciaInspection));
+    let inflateResult = await wallet.inflateEnd(
+        online,
+        await wallet.signPsbt(inflateBegin.psbt),
+    );
+    console.log("Inflated: " + toJson(inflateResult));
+    await mineAndRefresh(wallet, online);
+    inflateResult = await wallet.inflate(online, asset4.assetId, [50n], 2n, 1n);
+    console.log("Inflated: " + toJson(inflateResult));
+    await mineAndRefresh(wallet, online);
+
+    // burn some of the IFA asset, first in steps then in one go
+    const burnBegin = await wallet.burnBegin(
+        online,
+        asset4.assetId,
+        10n,
+        // burn reason: 32 bytes, hex-encoded
+        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        2n,
+        1n,
+        false,
+    );
+    console.log("Burn begin: " + toJson(burnBegin));
+    let burnResult = await wallet.burnEnd(
+        online,
+        await wallet.signPsbt(burnBegin.psbt),
+    );
+    console.log("Burned: " + toJson(burnResult));
+    await mineAndRefresh(wallet, online);
+    burnResult = await wallet.burn(online, asset4.assetId, 5n, null, 2n, 1n);
+    console.log("Burned: " + toJson(burnResult));
+    await mineAndRefresh(wallet, online);
+
+    const ifaBalance = await wallet.getAssetBalance(asset4.assetId);
+    console.log("IFA asset balance: " + toJson(ifaBalance));
+
+    // link the first IFA asset to the second one, in steps, and the second
+    // one to the BFA asset, in one go
+    const linkBegin = await wallet.linkBegin(
+        online,
+        asset4.assetId,
+        asset5.assetId,
+        2n,
+        1n,
+        // check the contract to link to, and don't just simulate the link
+        false,
+        false,
+    );
+    console.log("Link begin: " + toJson(linkBegin));
+    let linkResult = await wallet.linkEnd(
+        online,
+        await wallet.signPsbt(linkBegin.psbt),
+    );
+    console.log("Linked: " + toJson(linkResult));
+    await mineAndRefresh(wallet, online);
+    linkResult = await wallet.link(
+        online,
+        asset5.assetId,
+        asset6.assetId,
+        2n,
+        1n,
+        false,
+    );
+    console.log("Linked: " + toJson(linkResult));
+    await mineAndRefresh(wallet, online);
+
+    // not a mint receive, so nothing to lock for
+    let receivedMints = await rcvWallet.getReceivedMint(
+        receiveData1.recipientId,
+    );
+    console.log("Received mints: " + toJson(receivedMints));
+
+    // mint BFA assets to the receiver wallet (which doesn't know the asset yet,
+    // so it can't specify its ID)
+    const mintReceiveData = await rcvWallet.blindReceive(
+        rcvOnline,
+        null,
+        { Fungible: 100n },
+        "Exact",
+        rcvExpirationTimestamp,
+        [PROXY_URL],
+        1n,
+        null,
+        null,
+    );
+    const mintInvoiceData = await rgblib.invoiceData(mintReceiveData.invoice);
+    const mintBegin = await wallet.mintBegin(
+        online,
+        asset6.assetId,
+        {
+            recipientId: mintInvoiceData.recipientId,
+            witnessData: null,
+            assignment: { Fungible: 100n },
+            transportEndpoints: mintInvoiceData.transportEndpoints,
+            publicKey: mintInvoiceData.publicKey,
+            encryption: mintInvoiceData.encryption,
+            // the mint expires with its before block, not with a timestamp
+            expirationTimestamp: null,
+        },
+        // the lock has to be included on the EVM chain before this block
+        BigInt(evmBlockNumber() + MINT_LOCK_BLOCKS),
+        2n,
+        1n,
+        PROXY_URL,
+    );
+    console.log("Mint begin: " + toJson(mintBegin));
+
+    // the recipient checks the mint right away and tells what the lock has to
+    // match, while it waits for the lock to accept it
+    await rcvWallet.refresh(rcvOnline, null, [], false);
+    // the invoice isn't reused, so a single mint pays it
+    receivedMints = await rcvWallet.getReceivedMint(
+        mintInvoiceData.recipientId,
+    );
+    console.log("Received mints: " + toJson(receivedMints));
+    if (receivedMints.length !== 1) {
+        throw new Error(
+            "Expected 1 received mint, got " + receivedMints.length,
+        );
+    }
+    const receivedMint = receivedMints[0];
+
+    // lock the tokens on the bridge, then make the lock final
+    lockMint(token, bridge, receivedMint.amount, receivedMint.lockId);
+    evmMine(EVM_FINALITY_DEPTH);
+
+    // the recipient accepts the mint, then the minter broadcasts it
+    await waitForRefresh(rcvWallet, rcvOnline);
+    const mintResult = await wallet.mintEnd(
+        online,
+        await wallet.signPsbt(mintBegin.psbt),
+    );
+    console.log("Minted: " + toJson(mintResult));
+    mine(1);
+    await waitForRefresh(rcvWallet, rcvOnline);
+    await wallet.refresh(online, null, [], false);
+    const bfaBalance = await rcvWallet.getAssetBalance(asset6.assetId);
+    console.log("BFA asset balance: " + toJson(bfaBalance));
+
+    // export the UDA contract and import it into the receiver wallet, which
+    // doesn't know the asset yet, providing the media files of the contract
+    const contractsDir = `${DATA_DIR}/contracts`;
+    fs.mkdirSync(contractsDir, { recursive: true });
+    const contractPath = await wallet.exportContract(
+        asset3.assetId,
+        contractsDir,
+    );
+    console.log("Exported contract: " + contractPath);
+    const udaToken = (await wallet.getAssetMetadata(asset3.assetId)).token;
+    const udaMedia = udaToken && udaToken.media;
+    if (!udaMedia) {
+        throw new Error("The UDA asset has no media");
+    }
+    await rcvWallet.importContract(contractPath, [udaMedia.filePath]);
+    const udaBalance = await rcvWallet.getAssetBalance(asset3.assetId);
+    console.log("Imported UDA asset balance: " + toJson(udaBalance));
+
+    let transactions = await wallet.listTransactions(online, true);
+    console.log("Transactions: " + toJson(transactions));
+    transactions = await wallet.listTransactions(null, true);
+    console.log("Transactions (no online): " + toJson(transactions));
+
+    let unspents = await rcvWallet.listUnspents(rcvOnline, false, false);
+    console.log("Unspents: " + toJson(unspents));
+    unspents = await rcvWallet.listUnspents(null, false, true);
+    console.log("Unspents (no online): " + toJson(unspents));
+
+    try {
+        const feeEstimation = await wallet.getFeeEstimation(online, 7n);
+        console.log("Fee estimation: " + feeEstimation);
+    } catch (e) {
+        console.log("Error getting fee estimation: " + e);
+    }
+
+    let txid = await wallet.sendBtc(
+        online,
+        await rcvWallet.getAddress(),
+        700n,
+        3n,
+        false,
+    );
+    console.log("Sent BTC, txid: " + txid);
+
+    // prepare a BTC send without persisting it, then sign and finalize it
+    let sendBtcPsbt = await wallet.sendBtcBegin(
+        online,
+        await rcvWallet.getAddress(),
+        800n,
+        3n,
+        false,
+        true,
+    );
+    const finalizedPsbt = await wallet.finalizePsbt(
+        await wallet.signPsbt(sendBtcPsbt),
+    );
+    console.log("Finalized PSBT: " + finalizedPsbt);
+
+    sendBtcPsbt = await wallet.sendBtcBegin(
+        online,
+        await rcvWallet.getAddress(),
+        900n,
+        3n,
+        false,
+        false,
+    );
+    txid = await wallet.sendBtcEnd(online, await wallet.signPsbt(sendBtcPsbt));
+    console.log("Sent BTC in steps, txid: " + txid);
+
+    // drain the receiver wallet, which is not used anymore after this
+    const drainPsbt = await rcvWallet.drainToBegin(
+        rcvOnline,
+        await wallet.getAddress(),
+        2n,
+        false,
+    );
+    txid = await rcvWallet.drainToEnd(
+        rcvOnline,
+        await rcvWallet.signPsbt(drainPsbt),
+    );
+    console.log("Drained receiver wallet, txid: " + txid);
+
+    // backup
+    const backupPath = `${DATA_DIR}/backup.rgb-lib`;
+    const backupPass = "password";
+    fs.rmSync(backupPath, { force: true });
+    console.log("Performing backup...");
+    await wallet.backup(backupPath, backupPass);
+
+    // close the wallets, releasing the lock on their data directories, which
+    // would otherwise be held until they get garbage collected
+    console.log("Closing wallets...");
+    await wallet.close();
+    await rcvWallet.close();
+
+    // load the wallet back from its data directory. With `using`, the wallet
+    // is closed automatically when leaving the block
+    {
+        console.log("Loading wallet...");
+        await using loadedWallet = await rgblib.Wallet.load(
+            walletData.dataDir,
+            singlesigKeys.masterFingerprint,
+            singlesigKeys.mnemonic,
+        );
+        assets2 = await loadedWallet.listAssets([]);
+        console.log("Assets (loaded wallet): " + toJson(assets2));
+    }
+
+    // restore
+    console.log("Restoring backup...");
+    const restoreDir = `${DATA_DIR}/restored`;
+    fs.rmSync(restoreDir, { recursive: true, force: true });
+    await rgblib.restoreBackup(backupPath, backupPass, restoreDir);
+
+    // check restored wallet, which is closed when main returns
+    console.log("Instantiating restored wallet...");
+    walletData.dataDir = restoreDir;
+    await using restoredWallet = await rgblib.Wallet.create(
+        walletData,
+        singlesigKeys,
+    );
+    await restoredWallet.goOnline(onlineOptions());
+    assets2 = await restoredWallet.listAssets([]);
+    console.log("Assets: " + toJson(assets2));
+}
+
+main().catch((e) => {
+    console.error("Error running example: " + e);
+    Bare.exit(1);
+});

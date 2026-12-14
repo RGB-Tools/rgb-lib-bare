@@ -1,0 +1,9 @@
+{
+  "name": "rgb-lib-napi",
+  "version": "0.1.0",
+  "napi": {
+    "binaryName": "rgb-lib-napi",
+    "dtsHeaderFile": "./dts-header.d.ts",
+    "constEnum": false
+  }
+}

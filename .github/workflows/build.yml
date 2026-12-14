@@ -1,0 +1,475 @@
+name: Build
+
+# SECURITY: the build job writes to the GitHub Actions cache on any event but
+# pull_request. Never trigger this workflow on pull_request_target (or other
+# events running untrusted code with access to the base repository's secrets
+# and cache), as a pull request could then poison the cache used by master
+# builds
+on:
+  push:
+    branches: [ "master" ]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NODE_VERSION: 24
+  # the minimum Bare version, which the smoke tests run on: keep in sync with
+  # "engines" in package.json and the README. The example runs on the latest
+  # one, from the dev dependencies
+  BARE_MIN_VERSION: 1.37.0
+  # keep in sync with rgb-lib-nodejs, which builds the same crate with it
+  ZIG_VERSION: 0.16.0
+
+jobs:
+  # each target is built on a runner of its platform, so the addon can be
+  # loaded by Bare right after the build. The linux targets are still built
+  # via napi's --cross-compile (cargo-zigbuild), so they link against the
+  # (older) glibc zig targets by default (2.31 with zig 0.16) instead of the
+  # one of the runner (2.39), which would leave out e.g. Ubuntu 22.04. The
+  # install job checks the result on a glibc close to the minimum of Bare.
+  # The mobile packages can't be loaded on the runner: their prebuilds are
+  # checked instead, and the link job links them as an app build does
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-24.04, cross: true, zig_arch: x86_64 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm, cross: true, zig_arch: aarch64 }
+          - { target: darwin-x64, runner: macos-15-intel, cross: false }
+          - { target: darwin-arm64, runner: macos-15, cross: false }
+          - { target: win32-x64, runner: windows-2025, cross: false }
+          # all the hosts of each mobile package, one after the other. The
+          # android ones with the NDK of the runner image
+          - target: android
+            runner: ubuntu-24.04
+            cross: false
+            mobile: true
+            rust_targets: aarch64-linux-android,x86_64-linux-android
+          - target: ios
+            runner: macos-15
+            cross: false
+            mobile: true
+            rust_targets: aarch64-apple-ios,aarch64-apple-ios-sim
+    defaults:
+      run:
+        shell: bash
+    env:
+      # aws-lc-sys needs NASM to build for windows x64: use its prebuilt
+      # objects instead. Ignored on the other platforms
+      AWS_LC_SYS_PREBUILT_NASM: 1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - name: Cache cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rgb-lib/bindings/napi
+          key: ${{ matrix.target }}
+          save-if: ${{ github.event_name != 'pull_request' }}
+
+      - name: Install cargo-zigbuild
+        if: matrix.cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      # zig is the compiler and linker driver used by cargo-zigbuild
+      - name: Install zig
+        if: matrix.cross
+        working-directory: ${{ runner.temp }}
+        env:
+          ZIG_ARCH: ${{ matrix.zig_arch }}
+        run: |
+          zig_dir="zig-$ZIG_ARCH-linux-$ZIG_VERSION"
+          curl -fsSLO "https://ziglang.org/download/$ZIG_VERSION/$zig_dir.tar.xz"
+          sudo tar xf "$zig_dir.tar.xz" -C /usr/local
+          sudo ln -s "/usr/local/$zig_dir/zig" /usr/local/bin/zig
+          zig version
+
+      # @napi-rs/cli is needed by the build and bare by the smoke test.
+      # Optional dependencies can't be omitted, as both ship their binaries
+      # as such
+      - name: Install dev dependencies
+        run: npm install --ignore-scripts --no-audit --no-fund
+
+      - name: Build addon
+        env:
+          CROSS: ${{ matrix.cross }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          args=()
+          if [ "$CROSS" = "true" ]; then
+            args+=(--cross)
+          fi
+          bash scripts/build.sh "${args[@]}" "$TARGET"
+
+      # the build of the host lists the exports of the addon in index.js, for
+      # ES modules to import them by name: the list must be committed
+      - name: Check the exports list of index.js
+        if: ${{ !matrix.mobile }}
+        run: git diff --exit-code index.js
+
+      # in its own directory, as the dev dependencies have the latest one.
+      # Run with node, as bare-runtime's launcher is a node script
+      - name: Install the minimum Bare version
+        if: ${{ !matrix.mobile }}
+        run: npm install --prefix "$RUNNER_TEMP/bare-min" --no-audit --no-fund "bare-runtime@$BARE_MIN_VERSION"
+
+      - name: Smoke test
+        if: ${{ !matrix.mobile }}
+        run: |
+          bare=(node "$RUNNER_TEMP/bare-min/node_modules/bare-runtime/bin/bare")
+          "${bare[@]}" --version
+          "${bare[@]}" .github/scripts/smoke-test.js
+          "${bare[@]}" .github/scripts/smoke-test-esm.mjs
+
+      - name: Check mobile prebuilds
+        if: ${{ matrix.mobile }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: bash scripts/check-mobile-prebuilds.sh "$TARGET"
+
+      - name: Pack platform package
+        working-directory: platforms/${{ matrix.target }}
+        run: npm pack
+
+      - name: Upload platform package
+        uses: actions/upload-artifact@v7
+        with:
+          name: rgb-lib-bare-${{ matrix.target }}
+          path: platforms/${{ matrix.target }}/rgb-tools-rgb-lib-bare-${{ matrix.target }}-*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+      # the type definitions don't depend on the target: keep one copy
+      - name: Upload type definitions
+        if: matrix.target == 'linux-x64'
+        uses: actions/upload-artifact@v7
+        with:
+          name: types
+          path: index.d.ts
+          if-no-files-found: error
+          retention-days: 7
+
+  # the regtest services need linux docker, so the example only runs on
+  # linux-x64
+  example:
+    name: Run example on regtest (linux-x64)
+    needs: build
+    # run if the linux-x64 build succeeded, even if others failed
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          # rgb-lib is needed for the regtest services and test contracts
+          submodules: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install dev dependencies
+        run: npm install --ignore-scripts --no-audit --no-fund
+
+      - name: Download platform package
+        uses: actions/download-artifact@v8
+        with:
+          name: rgb-lib-bare-linux-x64
+          path: pkg
+
+      # in place of the published version npm may have installed, as the
+      # optional dependency it is
+      - name: Install platform package
+        run: |
+          dest=node_modules/@rgb-tools/rgb-lib-bare-linux-x64
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          tar xzf pkg/rgb-tools-rgb-lib-bare-linux-x64-*.tgz --strip-components=1 -C "$dest"
+
+      # the example is checked against the type definitions generated by the
+      # build, so a change of the API it doesn't follow fails here, rather
+      # than possibly going unnoticed at runtime (fields of objects that the
+      # addon doesn't know are ignored)
+      - name: Download type definitions
+        uses: actions/download-artifact@v8
+        with:
+          name: types
+
+      - name: Type-check example
+        run: npm run check-example
+
+      - name: Start regtest services
+        run: npm run regtest_start
+
+      - name: Run example
+        run: npm run example
+
+      - name: Show services logs
+        if: failure()
+        run: docker compose -f rgb-lib/tests/compose.yaml --profile '*' logs --no-color --tail 200
+
+      - name: Stop regtest services
+        if: always()
+        run: npm run regtest_stop
+
+  # install the packed packages in a new project, as users do, and load the
+  # addon from there, on Ubuntu 22.04: its glibc (2.35) is close to the
+  # minimum of the Bare runtime (2.34), which is higher than the one of the
+  # addons. This catches a zig update raising the glibc they need, and files
+  # missing from the packages
+  install:
+    name: Install and smoke test ${{ matrix.target }} (Ubuntu 22.04)
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-24.04 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # needed by actions/checkout and actions/setup-node
+      - name: Install tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates xz-utils
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download type definitions
+        uses: actions/download-artifact@v8
+        with:
+          name: types
+
+      - name: Download platform package
+        uses: actions/download-artifact@v8
+        with:
+          name: rgb-lib-bare-${{ matrix.target }}
+          path: dist
+
+      - name: Pack main package
+        run: |
+          mkdir -p dist
+          npm pack --pack-destination dist
+
+      # the other platform packages of the main package's optional
+      # dependencies are skipped, whether published or not. Paths are taken
+      # from RUNNER_TEMP, as ${{ runner.temp }} is the host's path, not the
+      # container's
+      - name: Install packages in a new project
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          dist="$PWD/dist"
+          app="$RUNNER_TEMP/app"
+          mkdir "$app"
+          cp .github/scripts/smoke-test.js .github/scripts/smoke-test-esm.mjs "$app/"
+          cd "$app"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund \
+            "$dist"/rgb-tools-rgb-lib-bare-[0-9]*.tgz \
+            "$dist/rgb-tools-rgb-lib-bare-$TARGET"-*.tgz \
+            "bare-runtime@$BARE_MIN_VERSION" bare-fs@^4 bare-os@^3
+
+      - name: Smoke test
+        run: |
+          cd "$RUNNER_TEMP/app"
+          npx --no-install bare --version
+          npx --no-install bare smoke-test.js @rgb-tools/rgb-lib-bare
+          npx --no-install bare smoke-test-esm.mjs @rgb-tools/rgb-lib-bare
+
+  # link the addon of a mobile package as the build of an app does: install
+  # the packed packages in a new project and run bare-link on a module that
+  # loads the main package, for all the hosts of the package. This checks that
+  # the "#binding" import resolves to the package on those hosts, and that
+  # bare-link takes its prebuilds. The ios one runs on macOS, where bare-link
+  # also signs the framework (ad hoc)
+  link:
+    name: Link ${{ matrix.target }} as an app build
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: android
+            runner: ubuntu-24.04
+            hosts: android-arm64 android-x64
+          - target: ios
+            runner: macos-15
+            hosts: ios-arm64 ios-arm64-simulator
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download type definitions
+        uses: actions/download-artifact@v8
+        with:
+          name: types
+
+      - name: Download platform package
+        uses: actions/download-artifact@v8
+        with:
+          name: rgb-lib-bare-${{ matrix.target }}
+          path: dist
+
+      - name: Pack main package
+        run: |
+          mkdir -p dist
+          npm pack --pack-destination dist
+
+      - name: Install packages in a new project
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          bare_link="$(node -p "require('./package.json').devDependencies['bare-link']")"
+          dist="$PWD/dist"
+          app="$RUNNER_TEMP/app"
+          mkdir "$app"
+          cd "$app"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund \
+            "$dist"/rgb-tools-rgb-lib-bare-[0-9]*.tgz \
+            "$dist/rgb-tools-rgb-lib-bare-$TARGET"-*.tgz \
+            "bare-link@$bare_link"
+          echo "require('@rgb-tools/rgb-lib-bare')" > app.js
+
+      - name: Link the addon
+        env:
+          TARGET: ${{ matrix.target }}
+          HOSTS: ${{ matrix.hosts }}
+        run: |
+          cd "$RUNNER_TEMP/app"
+          args=()
+          for host in $HOSTS; do
+            args+=(--host "$host")
+          done
+          if [ "$TARGET" = ios ]; then
+            args+=(--xcframework)
+          fi
+          npx --no-install bare-link "${args[@]}" --out linked app.js
+          find linked -type f | sort
+
+      - name: Check the linked addon
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cd "$RUNNER_TEMP/app"
+          name="rgb-tools__rgb-lib-bare-$TARGET"
+          version="$(node -p "require('@rgb-tools/rgb-lib-bare/package.json').version")"
+          if [ "$TARGET" = android ]; then
+            files=(
+              "linked/arm64-v8a/lib$name.$version.so"
+              "linked/x86_64/lib$name.$version.so"
+            )
+          else
+            xcframework="linked/$name.$version.xcframework"
+            files=(
+              "$xcframework/Info.plist"
+              "$xcframework/ios-arm64/$name.$version.framework/$name.$version"
+              "$xcframework/ios-arm64-simulator/$name.$version.framework/$name.$version"
+            )
+          fi
+          for file in "${files[@]}"; do
+            if [ ! -f "$file" ]; then
+              echo "missing: $file" >&2
+              exit 1
+            fi
+          done
+
+  # collect the packages to publish: the platform packages and the main one.
+  # Publishing itself is left to a maintainer
+  packages:
+    name: Collect packages
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download type definitions
+        uses: actions/download-artifact@v8
+        with:
+          name: types
+
+      - name: Pack main package
+        run: |
+          mkdir -p dist
+          npm pack --pack-destination dist
+
+      - name: Download platform packages
+        uses: actions/download-artifact@v8
+        with:
+          pattern: rgb-lib-bare-*
+          path: dist
+          merge-multiple: true
+
+      - name: List packages
+        run: ls -l dist
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: dist/*.tgz
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,7 @@
+/*.tgz
+/example/data/
+/docker-data/
+/index.d.ts
+/node_modules/
+/package-lock.json
+/platforms/

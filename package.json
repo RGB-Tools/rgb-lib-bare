@@ -1,0 +1,94 @@
+{
+  "name": "@rgb-tools/rgb-lib-bare",
+  "version": "0.3.0-beta.8",
+  "description": "Bare bindings for rgb-lib",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts"
+  ],
+  "imports": {
+    "#binding": {
+      "linux": {
+        "x64": "@rgb-tools/rgb-lib-bare-linux-x64",
+        "arm64": "@rgb-tools/rgb-lib-bare-linux-arm64"
+      },
+      "darwin": {
+        "x64": "@rgb-tools/rgb-lib-bare-darwin-x64",
+        "arm64": "@rgb-tools/rgb-lib-bare-darwin-arm64"
+      },
+      "win32": {
+        "x64": "@rgb-tools/rgb-lib-bare-win32-x64"
+      },
+      "android": {
+        "arm64": "@rgb-tools/rgb-lib-bare-android",
+        "x64": "@rgb-tools/rgb-lib-bare-android"
+      },
+      "ios": {
+        "arm64": "@rgb-tools/rgb-lib-bare-ios"
+      }
+    }
+  },
+  "scripts": {
+    "build": "bash scripts/build.sh",
+    "smoke": "bare .github/scripts/smoke-test.js && bare .github/scripts/smoke-test-esm.mjs",
+    "format": "prettier --tab-width 4 --write \"*.js\" \"scripts/*.js\" \"template/*.js\" \"example/*.{js,ts}\" \".github/scripts/*.{js,mjs}\"",
+    "format:check": "prettier --tab-width 4 --check \"*.js\" \"scripts/*.js\" \"template/*.js\" \"example/*.{js,ts}\" \".github/scripts/*.{js,mjs}\"",
+    "example": "bare example/example.js",
+    "regtest_start": "./rgb-lib/tests/regtest.sh prepare_bindings_examples_environment",
+    "regtest_stop": "./rgb-lib/tests/regtest.sh stop_services",
+    "version": "node scripts/update-platform-versions.js",
+    "check-example": "tsc -p example",
+    "prepack": "node -e \"require('fs').existsSync('index.d.ts') || (console.error('index.d.ts is missing, build a desktop platform package first'), process.exit(1))\""
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RGB-Tools/rgb-lib-bare.git"
+  },
+  "keywords": [
+    "rgb",
+    "bitcoin",
+    "bare"
+  ],
+  "author": "Zoe Faltibà <zoefaltiba@gmail.com>",
+  "license": "MIT",
+  "engines": {
+    "bare": ">=1.37.0"
+  },
+  "bugs": {
+    "url": "https://github.com/RGB-Tools/rgb-lib-bare/issues"
+  },
+  "homepage": "https://github.com/RGB-Tools/rgb-lib-bare#readme",
+  "devDependencies": {
+    "@napi-rs/cli": "^3",
+    "bare": "^1.37.0",
+    "bare-console": "^6.2.0",
+    "bare-fs": "^4.7.1",
+    "bare-link": "^5.0.0",
+    "bare-os": "^3.9.4",
+    "bare-runtime": "^1.37.0",
+    "bare-subprocess": "^5.2.3",
+    "prettier": "^3.3.3",
+    "typescript": "^7.0.2"
+  },
+  "optionalDependencies": {
+    "@rgb-tools/rgb-lib-bare-darwin-arm64": "0.3.0-beta.8",
+    "@rgb-tools/rgb-lib-bare-darwin-x64": "0.3.0-beta.8",
+    "@rgb-tools/rgb-lib-bare-linux-arm64": "0.3.0-beta.8",
+    "@rgb-tools/rgb-lib-bare-linux-x64": "0.3.0-beta.8",
+    "@rgb-tools/rgb-lib-bare-win32-x64": "0.3.0-beta.8"
+  },
+  "peerDependencies": {
+    "@rgb-tools/rgb-lib-bare-android": "0.3.0-beta.8",
+    "@rgb-tools/rgb-lib-bare-ios": "0.3.0-beta.8"
+  },
+  "peerDependenciesMeta": {
+    "@rgb-tools/rgb-lib-bare-android": {
+      "optional": true
+    },
+    "@rgb-tools/rgb-lib-bare-ios": {
+      "optional": true
+    }
+  }
+}
