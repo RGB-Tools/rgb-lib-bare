@@ -13,9 +13,9 @@ git submodule update --init --recursive
 ```
 
 The napi bindings are not part of any rgb-lib release tag yet, so the
-submodule points to a commit of the `napi_rs` branch (currently based on
-rgb-lib 0.3.0-beta.8). Keep the package version in `package.json` in step with
-the rgb-lib version of that commit.
+submodule points to an untagged commit (currently rgb-lib 0.3.0-beta.9, from
+the `bump_0.3.0-beta.9` branch). Keep the package version in `package.json` in
+step with the rgb-lib version of that commit.
 
 The procedure will build the [napi-rs] binding crate located at
 `rgb-lib/bindings/napi/`, the same one [rgb-lib-nodejs] uses. Bare bundles
@@ -314,7 +314,7 @@ done
 npm publish --access public rgb-tools-rgb-lib-bare-<version>.tgz
 ```
 
-For prerelease versions (e.g. `0.3.0-beta.8`), npm requires an explicit tag.
+For prerelease versions (e.g. `0.3.0-beta.9`), npm requires an explicit tag.
 To publish as `latest`, add `--tag latest` to each `npm publish`.
 
 [Android NDK]: https://developer.android.com/ndk
