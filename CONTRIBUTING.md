@@ -314,7 +314,7 @@ done
 npm publish --access public rgb-tools-rgb-lib-bare-<version>.tgz
 ```
 
-For prerelease versions (e.g. `0.3.0-beta.8`), npm requires an explicit tag.
+For prerelease versions (e.g. `0.3.0-beta.9`), npm requires an explicit tag.
 To publish as `latest`, add `--tag latest` to each `npm publish`.
 
 [Android NDK]: https://developer.android.com/ndk
