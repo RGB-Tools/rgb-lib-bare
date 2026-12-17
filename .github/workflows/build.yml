@@ -310,7 +310,7 @@ jobs:
           cd "$app"
           npm init -y > /dev/null
           npm install --no-audit --no-fund \
-            "$dist"/rgb-tools-rgb-lib-bare-[0-9]*.tgz \
+            "$dist"/rgb-lib-bare-[0-9]*.tgz \
             "$dist/rgb-tools-rgb-lib-bare-$TARGET"-*.tgz \
             "bare-runtime@$BARE_MIN_VERSION" bare-fs@^4 bare-os@^3
 
@@ -318,8 +318,8 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/app"
           npx --no-install bare --version
-          npx --no-install bare smoke-test.js @rgb-tools/rgb-lib-bare
-          npx --no-install bare smoke-test-esm.mjs @rgb-tools/rgb-lib-bare
+          npx --no-install bare smoke-test.js rgb-lib-bare
+          npx --no-install bare smoke-test-esm.mjs rgb-lib-bare
 
   # link the addon of a mobile package as the build of an app does: install
   # the packed packages in a new project and run bare-link on a module that
@@ -382,10 +382,10 @@ jobs:
           cd "$app"
           npm init -y > /dev/null
           npm install --no-audit --no-fund \
-            "$dist"/rgb-tools-rgb-lib-bare-[0-9]*.tgz \
+            "$dist"/rgb-lib-bare-[0-9]*.tgz \
             "$dist/rgb-tools-rgb-lib-bare-$TARGET"-*.tgz \
             "bare-link@$bare_link"
-          echo "require('@rgb-tools/rgb-lib-bare')" > app.js
+          echo "require('rgb-lib-bare')" > app.js
 
       - name: Link the addon
         env:
@@ -409,7 +409,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/app"
           name="rgb-tools__rgb-lib-bare-$TARGET"
-          version="$(node -p "require('@rgb-tools/rgb-lib-bare/package.json').version")"
+          version="$(node -p "require('rgb-lib-bare/package.json').version")"
           if [ "$TARGET" = android ]; then
             files=(
               "linked/arm64-v8a/lib$name.$version.so"

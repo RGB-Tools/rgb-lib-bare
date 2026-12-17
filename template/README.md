@@ -5,5 +5,5 @@ library and is intended to be installed as a dependency.
 
 See the [main package] for details.
 
-[main package]: https://www.npmjs.com/package/@rgb-tools/rgb-lib-bare
+[main package]: https://www.npmjs.com/package/rgb-lib-bare
 [rgb-lib]: https://github.com/RGB-Tools/rgb-lib

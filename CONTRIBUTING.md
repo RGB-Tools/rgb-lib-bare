@@ -311,7 +311,7 @@ that the platform packages it depends on exist when it's installed:
 for tarball in rgb-tools-rgb-lib-bare-{linux,darwin,win32,android,ios}-*.tgz; do
   npm publish --access public "$tarball"
 done
-npm publish --access public rgb-tools-rgb-lib-bare-<version>.tgz
+npm publish --access public rgb-lib-bare-<version>.tgz
 ```
 
 For prerelease versions (e.g. `0.3.0-beta.9`), npm requires an explicit tag.

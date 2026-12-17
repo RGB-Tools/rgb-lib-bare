@@ -1,5 +1,5 @@
 /**
- * Usage example for @rgb-tools/rgb-lib-bare.
+ * Usage example for rgb-lib-bare.
  *
  * Runs under the Bare runtime against the rgb-lib regtest services. It is a
  * port of the @rgb-tools/rgb-lib (Node.js) example, so it exercises the same

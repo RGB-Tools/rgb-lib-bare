@@ -1,5 +1,5 @@
 {
-  "name": "@rgb-tools/rgb-lib-bare",
+  "name": "rgb-lib-bare",
   "version": "0.3.0-beta.9",
   "description": "Bare bindings for rgb-lib",
   "main": "index.js",

@@ -32,7 +32,7 @@ mobile apps need to install themselves (see [Mobile apps](#mobile-apps)).
 Install the package with npm:
 
 ```sh
-npm install @rgb-tools/rgb-lib-bare
+npm install rgb-lib-bare
 ```
 
 ### Mobile apps
@@ -58,15 +58,15 @@ npx bare-link --host ios-arm64 --host ios-arm64-simulator --xcframework --out fr
 Import the package with:
 
 ```javascript
-const rgblib = require("@rgb-tools/rgb-lib-bare");
+const rgblib = require("rgb-lib-bare");
 ```
 
 or, from an ES module or TypeScript:
 
 ```typescript
-import * as rgblib from "@rgb-tools/rgb-lib-bare";
+import * as rgblib from "rgb-lib-bare";
 // or import only what's needed, e.g.
-import { generateKeys, Wallet } from "@rgb-tools/rgb-lib-bare";
+import { generateKeys, Wallet } from "rgb-lib-bare";
 ```
 
 Then call its exported functions. As an example, from an ES module (in
